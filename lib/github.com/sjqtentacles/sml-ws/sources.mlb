@@ -1,0 +1,11 @@
+(* Source files for sml-ws. Vendors sml-codec (sha1+base64) and sml-http. *)
+
+$(SML_LIB)/basis/basis.mlb
+
+../sml-codec/sources.mlb
+../sml-http/sources.mlb
+
+handshake.sig
+handshake.sml
+frame.sig
+frame.sml
