@@ -99,14 +99,18 @@ struct
 
   fun chr n = String.str (Char.chr n)
 
-  (* big-endian encoding of `v` in `n` bytes *)
+  (* big-endian encoding of `v` in `n` bytes. Peels off the low byte of `v`
+     with plain int div/mod (rather than a `Word` left-shift) so this is not
+     sensitive to the default `Word` width: MLton's is 32 bits, which cannot
+     represent a 56-bit shift (needed for the 8-byte length-prefix form) and
+     would otherwise divide by zero. *)
   fun beBytes (v, n) =
     let
-      fun loop (i, acc) =
+      fun loop (i, v, acc) =
         if i >= n then acc
-        else loop (i + 1, chr ((v div (Word.toInt (Word.<< (0w1, Word.fromInt (8 * i))))) mod 256) ^ acc)
+        else loop (i + 1, v div 256, chr (v mod 256) ^ acc)
     in
-      loop (0, "")
+      loop (0, v, "")
     end
 
   fun header (fin, opcode, masked, payloadLen) =

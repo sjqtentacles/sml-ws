@@ -38,7 +38,7 @@ val encodeMasked  : { maskKey : string, frame : frame } -> string
 val reassemble    : frame list -> (opcode * string) option
 ```
 
-## Example
+## Usage example
 
 ```sml
 (* server handshake *)
@@ -51,6 +51,41 @@ val "Hello" = #payload frame
 
 (* build a server text frame *)
 val out = WsFrame.encode { fin = true, opcode = WsFrame.Text, payload = "Hi" }
+```
+
+## Example
+
+`make example` builds and runs [`examples/demo.sml`](examples/demo.sml), which
+computes the opening-handshake accept key and response headers, then encodes/
+decodes a plain and a masked frame, exercises all three extended-length
+header forms, and reassembles a fragmented message, entirely in memory
+(output is byte-identical under MLton and Poly/ML):
+
+```
+Opening handshake (RFC 6455 4.2.2 test vector):
+  Sec-WebSocket-Key:    dGhlIHNhbXBsZSBub25jZQ==
+  Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=
+  Response headers:
+    Upgrade: websocket
+    Connection: Upgrade
+    Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=
+
+Server text frame, encoded then decoded:
+  encoded (hex):   810548656C6C6F
+  decoded payload: Hello
+  leftover bytes:  0
+
+Masked client frame, encoded then decoded back to plaintext:
+  encoded (hex):     81850001020348646E6F6F
+  unmasked payload:  Hello
+
+Extended payload-length forms (7 / 7+16 / 7+64 bit):
+  payload     10 bytes -> 2-byte header
+  payload    300 bytes -> 4-byte header
+  payload  70000 bytes -> 10-byte header
+
+Fragmented message reassembly:
+  opcode = 1, body = "Hello, world"
 ```
 
 ## Build
