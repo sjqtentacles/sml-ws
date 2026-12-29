@@ -19,6 +19,8 @@ Builds and tests identically under **MLton** and **Poly/ML**. Vendors
 - **`WsFrame`**: decode/encode single frames across the 7 / 7+16 / 7+64-bit
   length forms, with client masking; `decodeAll` drains a buffer into complete
   frames plus leftover bytes; `reassemble` joins a fragmented message.
+  `decodeRaw`/`encodeRaw` also carry the RSV bits and the mask key, which a
+  receiver needs to reject reserved bits or unmasked client frames.
 
 ## API sketch
 
@@ -36,6 +38,14 @@ val decodeAll     : string -> frame list * string
 val encode        : frame -> string
 val encodeMasked  : { maskKey : string, frame : frame } -> string
 val reassemble    : frame list -> (opcode * string) option
+
+type rawFrame = { fin : bool, rsv1 : bool, rsv2 : bool, rsv3 : bool
+                , opcode : opcode, mask : string option, payload : string }
+val decodeRaw     : string -> (rawFrame * string) option
+val encodeRaw     : rawFrame -> string
+
+exception BadMaskKey          (* encoding with a mask key that is not 4 bytes *)
+exception BadOpcode of int    (* encoding, or opcodeFromInt, outside 0..15 *)
 ```
 
 ## Usage example
@@ -96,7 +106,7 @@ make test-poly   # Poly/ML
 make all-tests   # both
 ```
 
-**23 deterministic checks** against RFC 6455 examples, green under both
+**57 deterministic checks** against RFC 6455 examples, green under both
 compilers.
 
 ## Installation
@@ -119,7 +129,7 @@ lib/github.com/sjqtentacles/
     frame.{sig,sml}      RFC 6455 frame codec + reassembly
     sources.mlb sml-ws.mlb
   sml-codec/ sml-http/ sml-uri/   vendored dependencies (committed)
-test/                    Harness suite (23 checks)
+test/                    Harness suite (57 checks)
 ```
 
 ## License
