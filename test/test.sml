@@ -79,6 +79,76 @@ struct
                  (true, reassemble [{ fin = true, opcode = Continuation, payload = "x" }] = NONE)
       val () = checkBool "unfinished message is incomplete"
                  (true, reassemble [frag1] = NONE)
+
+      val () = section "payload lengths beyond the buffer -> NONE"
+      (* 82 7F, then an 8-byte length *)
+      fun long bytes = "\130\127" ^ String.implode (map Char.chr bytes)
+      fun none name buf =
+        checkBool name (true, (decode buf = NONE) handle _ => false)
+      val () = none "2^31" (long [0,0,0,0,128,0,0,0])
+      val () = none "2^31 - 1" (long [0,0,0,0,127,255,255,255])
+      val () = none "2^62" (long [64,0,0,0,0,0,0,0])
+      val () = none "2^64 - 1" (long [255,255,255,255,255,255,255,255])
+      val () = none "2^32, low bytes zero" (long [0,0,0,1,0,0,0,0] ^ "abc")
+      val () = none "masked, 2^31 - 1"
+                 ("\130\255\000\000\000\000\127\255\255\255abcdefgh")
+      val () = none "8-byte length cut off" (long [0,0,0,0,0,0,0])
+      val () = none "2-byte length cut off" "\130\126\000"
+      val () = none "mask key cut off" "\129\128abc"
+      val () = none "one byte short, 8-byte length" (long [0,0,0,0,0,0,0,3] ^ "ab")
+      val () = checkBool "exact, 8-byte length"
+                 (true, decode (long [0,0,0,0,0,0,0,2] ^ "abc")
+                          = SOME ({ fin = true, opcode = Binary, payload = "ab" }, "c"))
+      val huge = long [0,0,0,0,128,0,0,0]
+      val () = checkBool "decodeAll keeps the frames before it"
+                 (true, (decodeAll (enc ^ huge)
+                          = ([{ fin = true, opcode = Text, payload = "Hello" }], huge))
+                        handle _ => false)
+      val body64k = CharVector.tabulate (65536, fn i => Char.chr (i mod 251))
+      val () = checkBool "65536-byte frame round-trip"
+                 (true, case decode (encode { fin = true, opcode = Binary, payload = body64k }) of
+                            SOME (f, "") => #payload f = body64k
+                          | _ => false)
+
+      val () = section "decodeRaw / encodeRaw keep the RSV and MASK bits"
+      fun raw (rsv1, rsv2, rsv3, mask) =
+        { fin = true, rsv1 = rsv1, rsv2 = rsv2, rsv3 = rsv3
+        , opcode = Text, mask = mask, payload = "Hello" }
+      fun both name (bytes, fr) =
+        ( checkBool ("decodeRaw " ^ name) (true, decodeRaw bytes = SOME (fr, ""))
+        ; checkString ("encodeRaw " ^ name) (bytes, encodeRaw fr) )
+      val () = both "plain" (helloFrame, raw (false, false, false, NONE))
+      val () = both "RSV1" ("\193\005Hello", raw (true, false, false, NONE))
+      val () = both "RSV2" ("\161\005Hello", raw (false, true, false, NONE))
+      val () = both "RSV3" ("\145\005Hello", raw (false, false, true, NONE))
+      val () = both "masked" (maskedHello, raw (false, false, false, SOME maskKey))
+      val () = checkBool "decode still ignores RSV1"
+                 (true, decode "\193\005Hello" = decode helloFrame)
+
+      val () = section "bad mask keys and opcodes"
+      fun badKey name (key, payload) =
+        checkBool name
+          (true, (encodeMasked { maskKey = key
+                               , frame = { fin = true, opcode = Text, payload = payload } }
+                  ; false)
+                 handle BadMaskKey => true | _ => false)
+      val () = badKey "2-byte key" ("ab", "Hello")
+      val () = badKey "2-byte key, 1-byte payload" ("ab", "x")
+      val () = badKey "empty key, empty payload" ("", "")
+      val () = badKey "5-byte key" ("abcde", "Hello")
+      fun badOp name (n, f) =
+        checkBool name (true, (f (); false) handle BadOpcode m => m = n | _ => false)
+      fun enc0 n () = ignore (encode { fin = true, opcode = Other n, payload = "" })
+      val () = badOp "encode Other 16" (16, enc0 16)
+      val () = badOp "encode Other 128" (128, enc0 128)
+      val () = badOp "encode Other ~1" (~1, enc0 ~1)
+      val () = badOp "encodeMasked Other 16"
+                 (16, fn () => ignore (encodeMasked
+                        { maskKey = maskKey
+                        , frame = { fin = true, opcode = Other 16, payload = "" } }))
+      val () = badOp "opcodeFromInt 16" (16, fn () => ignore (opcodeFromInt 16))
+      val () = checkString "encode Other 15"
+                 ("\143\000", encode { fin = true, opcode = Other 15, payload = "" })
     in
       ()
     end

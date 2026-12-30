@@ -7,6 +7,13 @@ struct
 
   type frame = { fin : bool, opcode : opcode, payload : string }
 
+  type rawFrame =
+    { fin : bool, rsv1 : bool, rsv2 : bool, rsv3 : bool
+    , opcode : opcode, mask : string option, payload : string }
+
+  exception BadMaskKey
+  exception BadOpcode of int
+
   fun opcodeToInt Continuation = 0
     | opcodeToInt Text = 1
     | opcodeToInt Binary = 2
@@ -21,7 +28,7 @@ struct
     | opcodeFromInt 8 = Close
     | opcodeFromInt 9 = Ping
     | opcodeFromInt 10 = Pong
-    | opcodeFromInt n = Other n
+    | opcodeFromInt n = if n < 0 orelse n > 15 then raise BadOpcode n else Other n
 
   fun byte s i = Char.ord (String.sub (s, i))
 
@@ -36,17 +43,22 @@ struct
                  (Word.fromInt (byte data i),
                   Word.fromInt (byte key (i mod 4))))))
 
-  (* big-endian integer from `n` bytes of `s` starting at `off` *)
-  fun beInt (s, off, n) =
+  (* Big-endian integer from `n` bytes of `s` starting at `off`, or NONE if it
+     exceeds `limit`.  An 8-byte length need not fit in the default `int`, so
+     compare before each step rather than after it. *)
+  fun beInt (s, off, n, limit) =
     let
       fun loop (i, acc) =
-        if i >= n then acc
-        else loop (i + 1, acc * 256 + byte s (off + i))
+        if i >= n then SOME acc
+        else if acc > limit div 256 then NONE
+        else
+          let val b = byte s (off + i)
+          in if b > limit - acc * 256 then NONE else loop (i + 1, acc * 256 + b) end
     in
       loop (0, 0)
     end
 
-  fun decode buf =
+  fun decodeRaw buf =
     let
       val len = String.size buf
     in
@@ -55,37 +67,44 @@ struct
         let
           val b0 = byte buf 0
           val b1 = byte buf 1
-          val fin = b0 div 128 = 1
-          val opcode = opcodeFromInt (b0 mod 16)
+          fun bit k = (b0 div k) mod 2 = 1
           val masked = b1 div 128 = 1
           val len7 = b1 mod 128
-          (* determine payload length and where the mask/payload start *)
-          val (payloadLen, lenBytes) =
-            if len7 < 126 then (len7, 0)
-            else if len7 = 126 then
-              (if len < 4 then (~1, 2) else (beInt (buf, 2, 2), 2))
-            else
-              (if len < 10 then (~1, 8) else (beInt (buf, 2, 8), 8))
+          (* where the mask/payload start *)
+          val lenBytes = if len7 < 126 then 0 else if len7 = 126 then 2 else 8
           val maskOff = 2 + lenBytes
-          val maskLen = if masked then 4 else 0
-          val payloadOff = maskOff + maskLen
+          val payloadOff = maskOff + (if masked then 4 else 0)
+          (* NONE if the payload cannot be complete in `buf` *)
+          val payloadLen =
+            if payloadOff > len then NONE
+            else if lenBytes = 0
+            then (if len7 > len - payloadOff then NONE else SOME len7)
+            else beInt (buf, 2, lenBytes, len - payloadOff)
         in
-          if payloadLen < 0 then NONE
-          else if payloadOff + payloadLen > len then NONE
-          else
-            let
-              val rawPayload = String.substring (buf, payloadOff, payloadLen)
-              val payload =
-                if masked
-                then applyMask (String.substring (buf, maskOff, 4), rawPayload)
-                else rawPayload
-              val consumed = payloadOff + payloadLen
-              val rest = String.extract (buf, consumed, NONE)
-            in
-              SOME ({ fin = fin, opcode = opcode, payload = payload }, rest)
-            end
+          case payloadLen of
+              NONE => NONE
+            | SOME n =>
+                let
+                  val body = String.substring (buf, payloadOff, n)
+                  val mask = if masked then SOME (String.substring (buf, maskOff, 4))
+                             else NONE
+                in
+                  SOME ({ fin = bit 128, rsv1 = bit 64, rsv2 = bit 32, rsv3 = bit 16
+                        , opcode = opcodeFromInt (b0 mod 16)
+                        , mask = mask
+                        , payload = case mask of
+                                        SOME key => applyMask (key, body)
+                                      | NONE => body },
+                        String.extract (buf, payloadOff + n, NONE))
+                end
         end
     end
+
+  fun decode buf =
+    case decodeRaw buf of
+        NONE => NONE
+      | SOME ({ fin, opcode, payload, ... } : rawFrame, rest) =>
+          SOME ({ fin = fin, opcode = opcode, payload = payload }, rest)
 
   fun decodeAll buf =
     let
@@ -113,24 +132,35 @@ struct
       loop (0, v, "")
     end
 
-  fun header (fin, opcode, masked, payloadLen) =
+  fun encodeRaw ({ fin, rsv1, rsv2, rsv3, opcode, mask, payload } : rawFrame) =
     let
-      val b0 = (if fin then 128 else 0) + opcodeToInt opcode
-      val maskBit = if masked then 128 else 0
+      val oper = opcodeToInt opcode
+      val () = if oper < 0 orelse oper > 15 then raise BadOpcode oper else ()
+      val () = case mask of
+                   SOME key => if String.size key <> 4 then raise BadMaskKey else ()
+                 | NONE => ()
+      fun bit (b, k) = if b then k else 0
+      val b0 = bit (fin, 128) + bit (rsv1, 64) + bit (rsv2, 32) + bit (rsv3, 16) + oper
+      val maskBit = bit (Option.isSome mask, 128)
+      val payloadLen = String.size payload
       val lenPart =
         if payloadLen < 126 then chr (maskBit + payloadLen)
         else if payloadLen < 65536 then chr (maskBit + 126) ^ beBytes (payloadLen, 2)
         else chr (maskBit + 127) ^ beBytes (payloadLen, 8)
+      val body = case mask of
+                     SOME key => key ^ applyMask (key, payload)
+                   | NONE => payload
     in
-      chr b0 ^ lenPart
+      chr b0 ^ lenPart ^ body
     end
 
-  fun encode ({ fin, opcode, payload } : frame) =
-    header (fin, opcode, false, String.size payload) ^ payload
+  fun toRaw (mask, { fin, opcode, payload } : frame) : rawFrame =
+    { fin = fin, rsv1 = false, rsv2 = false, rsv3 = false
+    , opcode = opcode, mask = mask, payload = payload }
 
-  fun encodeMasked { maskKey, frame = { fin, opcode, payload } } =
-    header (fin, opcode, true, String.size payload) ^
-    maskKey ^ applyMask (maskKey, payload)
+  fun encode frame = encodeRaw (toRaw (NONE, frame))
+
+  fun encodeMasked { maskKey, frame } = encodeRaw (toRaw (SOME maskKey, frame))
 
   fun reassemble [] = NONE
     | reassemble ((first : frame) :: rest) =
